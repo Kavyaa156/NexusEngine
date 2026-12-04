@@ -1,11 +1,68 @@
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, Request, status, Depends
 from fastapi.responses import JSONResponse
 import asyncio
 import time
 from models import QueryRequest
 from stream_router import router as stream_router
+from contextlib import asynccontextmanager
+from redis_client import close_redis, init_redis, get_redis
+from cache import delete_session, get_session, set_session
+from rate_limiter import RateLimiter
+import redis.asyncio as redis
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_redis()
+    try:
+        yield 
+    finally:
+        await close_redis()
+
+app = FastAPI(title="NexusEngine", lifespan=lifespan)
+
+# Example reusable limiters
+standard_limit = RateLimiter(max_requests=30, window_seconds=60)
+strict_limit = RateLimiter(max_requests=5, window_seconds=60)
+
+@app.get("/health", dependencies=[Depends(standard_limit)])
+async def health_check():
+    return {"status": "ok"}
+
+
+@app.post("/query", dependencies=[Depends(strict_limit)])
+async def run_query(payload: dict):
+    return {"received": payload}
+
+
+@app.post("/session/{session_id}")
+async def create_or_update_session(
+    session_id: str,
+    data: dict,
+    redis_conn: redis.Redis = Depends(get_redis),
+    _: None = Depends(standard_limit),
+):
+    await set_session(redis_conn, session_id, data)
+    return {"session_id": session_id, "stored": True}
+
+
+@app.get("/session/{session_id}")
+async def read_session(
+    session_id: str,
+    redis_conn: redis.Redis = Depends(get_redis),
+    _: None = Depends(standard_limit),
+):
+    session_data = await get_session(redis_conn, session_id, refresh_ttl=True)
+    return {"session_id": session_id, "data": session_data}
+
+
+@app.delete("/session/{session_id}")
+async def remove_session(
+    session_id: str,
+    redis_conn: redis.Redis = Depends(get_redis),
+    _: None = Depends(standard_limit),
+):
+    deleted = await delete_session(redis_conn, session_id)
+    return {"session_id": session_id, "deleted": bool(deleted)}
 
 app.include_router(stream_router)
 
