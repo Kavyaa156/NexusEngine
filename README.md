@@ -1,4 +1,4 @@
-```markdown
+
 # NexusEngine
 
 Asynchronous AI knowledge and analytics backend built with **FastAPI**, **Python (`asyncio`)**, and **Upstash Redis** (`redis.asyncio`), served via **Uvicorn**.
