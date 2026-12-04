@@ -1,43 +1,45 @@
-
 # NexusEngine
 
-Asynchronous AI knowledge and analytics backend built with **FastAPI**, **Python (`asyncio`)**, and **Upstash Redis** (`redis.asyncio`), served via **Uvicorn**.
+A high-performance asynchronous AI knowledge, hybrid retrieval, and execution-tracking backend built with **Python (`asyncio`)**, **FastAPI**, **Pydantic V2**, **PostgreSQL (`asyncpg` + SQLAlchemy 2.0)**, and **Upstash Redis (`redis.asyncio`)**.
 
-This stage of the project implements the **state, session caching, and rate-limiting foundation** along with core API routes and interactive testing via Swagger UI.
-
----
-
-## Architecture & Module Responsibilities
-
-* **`redis_client.py` (Connection Lifecycle & Pool)**
-  * Initializes a shared async Upstash Redis connection pool on application startup (`init_redis()`).
-  * Closes the connection cleanly on application shutdown (`close_redis()`).
-  * Exposes the active Redis client to FastAPI routes and dependencies via `get_redis()`.
-* **`cache.py` (Namespacing, Serialization, TTL Sessions & Atomic Counters)**
-  * Namespaces Redis keys so session data and rate-limit counters stay isolated.
-  * Serializes Python dictionaries to JSON when storing sessions and deserializes JSON back into Python objects on read.
-  * Manages session CRUD (`set_session`, `get_session`, `delete_session`) and time-to-live (`TTL`) expiration / sliding refresh (`get_ttl`).
-  * Implements fixed-window rate-limit counter updates (`hit_rate_limit_counter`) using atomic Redis `INCR` and `EXPIRE` operations.
-* **`rate_limiter.py` (FastAPI Rate-Limiting Dependency)**
-  * Provides a reusable `RateLimiter(max_requests=..., window_seconds=...)` dependency factory.
-  * Resolves request identity by `X-User-Id` header (`scope="user"`) when present, falling back to the client IP address (`scope="ip"`).
-  * Attaches `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` response headers.
-  * Rejects requests above `max_requests` with `429 Too Many Requests` and a `Retry-After` header indicating remaining window seconds.
-* **`main.py` (Application Entry Point & Routes)**
-  * Wires `init_redis()` and `close_redis()` into FastAPI's `lifespan` context manager.
-  * Defines reusable limiter instances (such as `standard_limit` and `strict_limit`) and attaches them via `Depends(...)`.
-  * Exposes routes including `/health`, `/query`, `/stream`, and `/session/{session_id}` (Create/Update, Read, Delete).
+NexusEngine is architected to combine non-blocking concurrency, token-level response streaming, durable relational persistence, and low-latency distributed caching and rate limiting into a modular, production-oriented API service.
 
 ---
 
-## Tech Stack & Why Each Was Used
+## Core Capabilities & Implemented Architecture
 
-| Technology | Role | Reason for Selection |
+### 1. Asynchronous Concurrency & Background Task Queue
+* **Concurrent Execution (`test_async.py`):** Non-blocking I/O orchestration leveraging `asyncio.gather()` and `asyncio.as_completed()` to handle parallel network operations efficiently.
+* **Producer-Consumer Worker Pipeline (`task_queue.py`):** Decoupled asynchronous background job processing built on `asyncio.Queue()`, enabling scalable, non-blocking task dispatch and worker consumption.
+
+### 2. Async API Layer, Validation & Observability
+* **FastAPI Application & Lifecycle (`main.py`):** Fully asynchronous route handlers paired with FastAPI's `lifespan` context manager to initialize and cleanly close shared database and Redis resources.
+* **Strict Schema Validation (`models.py`):** Strongly typed request and response contracts powered by **Pydantic V2**, complete with custom field validators for input integrity.
+* **Middleware & Fault Tolerance (`main.py`):** Request-tracing middleware measuring end-to-end execution latency (`X-Process-Time`) alongside centralized asynchronous exception handlers for consistent error responses.
+
+### 3. Real-Time Token Streaming (Server-Sent Events)
+* **Chunked HTTP Streaming (`stream_router.py`):** Real-time token-by-chunk response delivery over `/stream` implemented with `StreamingResponse` and asynchronous generators (`async def` / `yield`), providing low-latency progressive output over standard HTTP.
+
+### 4. Asynchronous Relational Persistence (Repository Pattern)
+* **Async Database Engine (`database.py`):** Non-blocking PostgreSQL connectivity configured with `asyncpg`, SQLAlchemy 2.0 `AsyncSession`, and async context managers.
+* **Domain Data Models (`models_db.py`):** Strongly typed SQLAlchemy 2.0 mapped ORM entities for `Users`, `Executions`, and `Logs`.
+* **Decoupled Data Access (`repo.py`):** Clean **Repository pattern** abstraction isolating persistence queries from API routing and business logic.
+
+### 5. Distributed Session Store & Traffic Rate Limiting
+* **Async Redis Client (`redis_client.py`):** Shared `redis.asyncio` connection pool managed across application startup and shutdown and injected via FastAPI dependencies.
+* **Namespaced Caching & TTL Sessions (`cache.py`):** Key-namespaced Redis storage with JSON serialization/deserialization, CRUD session helpers, and automatic Time-To-Live (`TTL`) expiration.
+* **User & IP-Scoped Rate Limiter (`rate_limiter.py`):** Reusable FastAPI dependency enforcing fixed-window rate limits via atomic Redis `INCR` and `EXPIRE` operations, emitting standard `X-RateLimit-*` headers and returning `429 Too Many Requests` with `Retry-After` guidance when thresholds are exceeded[cite: 3, 4, 6].
+
+---
+
+## Technology Stack
+
+| Layer | Technology | Purpose |
 | :--- | :--- | :--- |
-| **Python (`asyncio`)** | Language & async runtime | Non-blocking I/O while awaiting network calls to Redis and downstream services. |
-| **FastAPI** | Web framework & dependency injection | Clean `async` endpoints, request validation, `Depends(...)` composition, and automatic OpenAPI/Swagger UI docs. |
-| **Upstash Redis (`redis.asyncio`)** | In-memory store, TTL & counters | Fast key-value operations, automatic TTL expiration, atomic `INCR`/`EXPIRE` counters, and managed TLS connectivity. |
-| **Uvicorn** | ASGI server | Runs the FastAPI app locally with `--reload` support during development. |
+| **Runtime & Concurrency** | Python 3, `asyncio` | Non-blocking I/O, concurrent task orchestration, and `asyncio.Queue` workers |
+| **Web Framework & Validation** | FastAPI, Pydantic V2, Uvicorn | Async REST/SSE endpoints, dependency injection, strict schema validation, and OpenAPI docs |
+| **Relational Database** | PostgreSQL, `asyncpg`, SQLAlchemy 2.0 | Asynchronous ORM persistence and Repository-pattern data access |
+| **In-Memory Store & Throttling** | Upstash Redis (`redis.asyncio`) | Low-latency JSON session storage, TTL expiration, and atomic rate-limit counters |
 
 ---
 
@@ -45,63 +47,93 @@ This stage of the project implements the **state, session caching, and rate-limi
 
 ```text
 NexusEngine/
-├── main.py
-├── redis_client.py
-├── cache.py
-├── rate_limiter.py
-└── README.md
+├── main.py              # FastAPI app entry point, lifespan management, middleware & core routes
+├── models.py            # Pydantic V2 schemas and custom validation rules
+├── stream_router.py     # Server-Sent Events (SSE) async streaming endpoint
+├── task_queue.py        # Async producer-consumer worker queue (asyncio.Queue)
+├── database.py          # Async SQLAlchemy 2.0 engine and AsyncSession configuration
+├── models_db.py         # SQLAlchemy 2.0 mapped ORM models (Users, Executions, Logs)
+├── repo.py              # Repository-pattern persistence layer
+├── redis_client.py      # Shared async Redis client and connection pool lifecycle
+├── cache.py             # Namespaced JSON session store, TTL management & atomic counters
+├── rate_limiter.py      # Reusable User/IP rate-limiting dependency (429 + Retry-After)
+├── test_async.py        # Concurrent async I/O benchmark and verification script
+├── verify_setup.py      # Environment and service connectivity verification script
+├── .gitignore           # Excludes environment secrets, virtual environments, and cache artifacts
+└── README.md            # Project documentation
 
 ```
 
 ---
 
-## Running & Testing Locally
+## Getting Started
 
-### 1. Start the Server
+### Prerequisites
 
-From the project root with your virtual environment active:
+* Python 3.11+
+* PostgreSQL instance (configured via `DATABASE_URL` in `.env`)
+* Redis / Upstash Redis instance (configured via `REDIS_URL` in `.env`)
 
+### Local Setup & Execution
+
+1. **Create and activate a virtual environment, then install dependencies:**
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn main:app --reload
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 
 ```
 
-### 2. Interactive Testing in Swagger UI
 
-Open `http://127.0.0.1:8000/docs` in your browser to test:
-
-1. **Create / Update Session:** `POST /session/{session_id}` (e.g., `session_id = test-1`, body `{"topic": "redis"}`) -> returns `200` with `"stored": true` and `x-ratelimit-*` headers.
-2. **Read Session:** `GET /session/{session_id}` -> returns stored data and decrements `x-ratelimit-remaining`.
-3. **Delete / TTL Expiry Check:** `DELETE /session/{session_id}` -> returns `200` with `"deleted": true` if still active, or `"deleted": false` if the session already expired via Redis TTL.
-4. **Rate Limit (`429`) Check:** Send repeated requests to a rate-limited endpoint (such as `POST /query`) beyond `max_requests` within `window_seconds` to observe `429 Too Many Requests` and `Retry-After`.
-
-### 3. Burst Rate-Limit Test via PowerShell
-
-In a second PowerShell terminal while Uvicorn is running:
-
+2. **Verify environment configuration:**
 ```powershell
-1..7 | ForEach-Object {
-    try {
-        $r = Invoke-WebRequest -Uri "[http://127.0.0.1:8000/query](http://127.0.0.1:8000/query)" -Method POST -Body '{"q":"test"}' -ContentType "application/json"
-        "Req $_ -> $($r.StatusCode) | Remaining: $($r.Headers['X-RateLimit-Remaining'])"
-    } catch {
-        "Req $_ -> $($_.Exception.Response.StatusCode.value__) | Retry-After: $($_.Exception.Response.Headers['Retry-After'])"
-    }
-}
+python verify_setup.py
 
 ```
 
-### 4. Stop the Server
 
-Press `Ctrl+C` in the Uvicorn terminal window when finished.
+3. **Start the ASGI server:**
+```powershell
+uvicorn main:app --reload
+
+```
+
+
+4. **Explore interactive API documentation:**
+Navigate to `http://127.0.0.1:8000/docs` to inspect schemas and test endpoints (`/health`, `/query`, `/stream`, and `/session/{session_id}`).
+
+
 
 ---
 
-## Current Status & Next Steps
+## Verification & Testing
 
-* **Completed:** Async Upstash Redis client lifecycle, JSON session caching with TTL, atomic `INCR` + `EXPIRE` rate limiting (`user` and `ip` scopes with `429` + `Retry-After`), and end-to-end Swagger UI verification.
-* **Upcoming:** Implement business logic inside `/query` and `/stream` (AI knowledge retrieval, analytics, and streaming responses), refine user authentication/proxy IP handling as needed, and add automated test coverage.
+* **SSE Streaming Check:**
+```powershell
+curl -N [http://127.0.0.1:8000/stream](http://127.0.0.1:8000/stream)
 
 ```
 
-```
+
+* **Rate-Limiting Verification:**
+Burst requests against protected endpoints (e.g., `POST /query`) return `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers on allowed calls and HTTP `429 Too Many Requests` with a `Retry-After` header once the window threshold is reached.
+
+
+
+---
+
+## Roadmap
+
+* Integrate end-to-end hybrid retrieval and execution logging (`Users`, `Executions`, `Logs`) directly into `/query` and `/stream` pipelines.
+* Expand automated unit and integration test suites with `pytest` and `httpx.AsyncClient`.
+* Add token-based authentication and reverse-proxy header validation for production deployment.
+
+---
+
+## Author
+
+**Kavyaa More** — Final-year B.E. Artificial Intelligence & Data Science
+
+Building at the intersection of computer vision, deep learning security, and digital privacy.
+
+[GitHub](https://github.com/Kavyaa156)
